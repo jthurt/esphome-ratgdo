@@ -286,7 +286,11 @@ namespace secplus1 {
 
                 if (this->flags_.awaiting_0x38_resp) {
                     const uint32_t since_tx = this->last_rx_ - this->sent_0x38_;
-                    if (since_tx > 60 || (is_command_byte && ser_byte != 0x38)) {
+                    if (since_tx < 3 || (ser_byte == 0x38 && since_tx <= 60)) {
+                        // our own 0x38 echoing back, possibly garbled by the half-duplex line.
+                        // Checked first: a garbled echo can land in the command range.
+                        continue; // own echo; deliberately not logged (reply window)
+                    } else if (since_tx > 60 || is_command_byte) {
                         // no answer to our 0x38, or the panel has started talking again
                         ESP_LOGD(TAG, "[%d] No reply to 0x38 (next byte %02X after %u ms)", this->last_rx_, ser_byte, since_tx);
                         this->flags_.awaiting_0x38_resp = false;
@@ -294,9 +298,6 @@ namespace secplus1 {
                             this->no_reply_count_++;
                         }
                         this->infer_door_state_from_silence();
-                    } else if (ser_byte == 0x38 || since_tx < 3) {
-                        // our own 0x38 echoing back, possibly garbled by the half-duplex line
-                        continue; // own echo; deliberately not logged (reply window)
                     } else {
                         this->flags_.awaiting_0x38_resp = false;
                         ESP_LOGD(TAG, "[%d] 0x38 reply: [%02X] after %u ms", this->last_rx_, ser_byte, since_tx);
@@ -318,6 +319,9 @@ namespace secplus1 {
                     this->rx_byte_count_ = 0;
                     if (this->prev_ignored_byte_ == 0x40 && (ser_byte == 0x00 || ser_byte == 0x80)) {
                         const bool running = ser_byte == 0x80;
+                        if (running) {
+                            this->motor_ran_since_state_ = true;
+                        }
                         if (running != static_cast<bool>(this->flags_.motor_running)) {
                             this->flags_.motor_running = running;
                             this->motor_changed_at_ = this->last_rx_;
@@ -530,6 +534,7 @@ namespace secplus1 {
             } else {
                 this->maybe_door_state = door_state;
                 this->door_state = door_state;
+                this->motor_ran_since_state_ = false;
                 if (this->door_state == DoorState::STOPPED || this->door_state == DoorState::OPEN || this->door_state == DoorState::CLOSED) {
                     this->flags_.door_moving = false;
                 } else if (this->door_state == DoorState::OPENING || this->door_state == DoorState::CLOSING) {
@@ -595,6 +600,7 @@ namespace secplus1 {
         }
         this->maybe_door_state = door_state;
         this->door_state = door_state;
+        this->motor_ran_since_state_ = false;
         if (door_state == DoorState::STOPPED || door_state == DoorState::OPEN || door_state == DoorState::CLOSED) {
             this->flags_.door_moving = false;
         }
@@ -622,8 +628,14 @@ namespace secplus1 {
             return;
         }
         // stopped and silent: closed. An open or stopped door answers every query, so it takes
-        // more silence to overrule those states than closing, opening or unknown.
-        const uint8_t needed = (s == DoorState::OPEN || s == DoorState::STOPPED) ? 6 : 3;
+        // more silence to overrule those states than closing, opening or unknown, and the door
+        // cannot have closed unless the motor has run since. Without that, a quiet opener would
+        // turn an open door into a false CLOSED; this way the worst case is a stale OPEN.
+        const bool was_open = s == DoorState::OPEN || s == DoorState::STOPPED;
+        if (was_open && !this->motor_ran_since_state_) {
+            return;
+        }
+        const uint8_t needed = was_open ? 6 : 3;
         if (this->no_reply_count_ >= needed) {
             ESP_LOGD(TAG, "Inferred CLOSED: motor stopped, %u queries unanswered (was %s)", this->no_reply_count_, LOG_STR_ARG(DoorState_to_string(s)));
             this->apply_door_state(DoorState::CLOSED);

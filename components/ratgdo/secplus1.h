@@ -182,6 +182,7 @@ namespace secplus1 {
         uint16_t rx_byte_count_ { 0 };
 
         // Group all 1-byte members at the end to minimize padding
+        bool motor_ran_since_state_ { false }; // the motor has run since the door state was last set
         LightState light_state { LightState::UNKNOWN };
         LockState lock_state { LockState::UNKNOWN };
         DoorState door_state { DoorState::UNKNOWN };

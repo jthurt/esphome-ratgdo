@@ -36,6 +36,27 @@ namespace secplus1 {
         if (rx_cmd) {
             this->handle_command(rx_cmd.value());
         }
+        if (this->flags_.inject_0x38_pending) {
+            // The opener answers the panel's 0x37 with one byte ~20 ms later, and the panel's
+            // next traffic starts ~240 ms after the 0x37. Sending 0x38 straight after the 0x37
+            // collides with that answer, so wait for it (or 50 ms if none comes), let the line
+            // settle for 5 ms, and send in the gap. Give up if the gap is too old to be safe.
+            const uint32_t now = millis();
+            const uint32_t since_poll = now - this->last_0x37_;
+            if (since_poll > 150) {
+                ESP_LOGW(TAG, "[%d] Missed the 0x38 window after a 0x37 poll (%u ms)", now, since_poll);
+                this->flags_.inject_0x38_pending = false;
+            } else if ((this->flags_.got_0x37_reply && now - this->last_rx_ >= 5) || since_poll >= 50) {
+                this->flags_.inject_0x38_pending = false;
+                // Sent without transmit_byte()'s log line: logging over the API inside the
+                // ~25 ms in which the reply arrives looked like it garbled the reply on ESP8266.
+                this->uart_.write(static_cast<uint8_t>(CommandType::QUERY_DOOR_STATUS));
+                this->last_tx_ = millis();
+                this->sent_0x38_ = this->last_tx_;
+                this->last_status_query_ = this->sent_0x38_;
+                this->flags_.awaiting_0x38_resp = true;
+            }
+        }
         auto tx_cmd = this->pending_tx();
         if (
             (millis() - this->last_tx_) > 200 && // don't send twice in a period
@@ -244,6 +265,7 @@ namespace secplus1 {
         this->enqueue_transmit(CommandType::QUERY_DOOR_STATUS);
         if (this->door_state == DoorState::STOPPED || this->door_state == DoorState::OPEN || this->door_state == DoorState::CLOSED) {
             this->flags_.door_moving = true;
+            this->door_moving_since_ = millis();
         }
     }
 
@@ -258,11 +280,54 @@ namespace secplus1 {
             while (this->uart_.available()) {
                 uint8_t ser_byte = this->uart_.read();
                 this->last_rx_ = millis();
+                const bool is_command_byte = ser_byte >= 0x30 && ser_byte <= 0x3A;
+
+                if (this->flags_.awaiting_0x38_resp) {
+                    const uint32_t since_tx = this->last_rx_ - this->sent_0x38_;
+                    if (since_tx > 60 || (is_command_byte && ser_byte != 0x38)) {
+                        // no answer to our 0x38, or the panel has started talking again
+                        ESP_LOGD(TAG, "[%d] No reply to 0x38 (next byte %02X after %u ms)", this->last_rx_, ser_byte, since_tx);
+                        this->flags_.awaiting_0x38_resp = false;
+                        if (this->no_reply_count_ < 255) {
+                            this->no_reply_count_++;
+                        }
+                        this->infer_door_state_from_silence();
+                    } else if (ser_byte == 0x38 || since_tx < 3) {
+                        // our own 0x38 echoing back, possibly garbled by the half-duplex line
+                        continue; // own echo; deliberately not logged (reply window)
+                    } else {
+                        this->flags_.awaiting_0x38_resp = false;
+                        ESP_LOGD(TAG, "[%d] 0x38 reply: [%02X] after %u ms", this->last_rx_, ser_byte, since_tx);
+                        this->rx_byte_count_ = 0;
+                        return RxCommand { CommandType::QUERY_DOOR_STATUS, ser_byte };
+                    }
+                }
+
+                if (this->flags_.inject_0x38_pending && !is_command_byte && !this->flags_.got_0x37_reply && this->last_rx_ - this->last_0x37_ < 60) {
+                    ESP_LOG2(TAG, "[%d] Opener answered 0x37: [%02X]", this->last_rx_, ser_byte);
+                    this->flags_.got_0x37_reply = true;
+                    this->rx_byte_count_ = 0;
+                    continue;
+                }
 
                 if (ser_byte < 0x30 || ser_byte > 0x3A) {
                     char hex[format_hex_pretty_size(1)];
                     ESP_LOG2(TAG, "[%d] Ignoring byte [%s], baud: %d", millis(), format_hex_pretty_to(hex, &ser_byte, 1), this->uart_.baudRate());
                     this->rx_byte_count_ = 0;
+                    if (this->prev_ignored_byte_ == 0x40 && (ser_byte == 0x00 || ser_byte == 0x80)) {
+                        const bool running = ser_byte == 0x80;
+                        if (running != static_cast<bool>(this->flags_.motor_running)) {
+                            this->flags_.motor_running = running;
+                            this->motor_changed_at_ = this->last_rx_;
+                            ESP_LOGD(TAG, "Motor %s (bus 40 %02X)", running ? "running" : "stopped", ser_byte);
+                        }
+                        if (running && !this->flags_.door_moving) {
+                            // a remote or the panel started the door: poll every cycle while it moves
+                            this->flags_.door_moving = true;
+                            this->door_moving_since_ = this->last_rx_;
+                        }
+                    }
+                    this->prev_ignored_byte_ = ser_byte;
                     continue;
                 }
                 this->rx_packet_[this->rx_byte_count_++] = ser_byte;
@@ -355,8 +420,53 @@ namespace secplus1 {
                 this->flags_.wall_panel_starting = true;
             }
         } else if (cmd.req == CommandType::QUERY_DOOR_STATUS) {
+            uint8_t resp = cmd.resp;
+            if (this->flags_.is_0x37_panel) {
+                // Local fix. On this ESP8266 with a 0x37 panel the opener's replies arrive in
+                // consistent mangled forms (2026-11-26 captures): 12 for 52 open, 04 for 54 closing,
+                // 06 for 56 stopped, 2A for 55 closed. Opening (51) and closed at rest mostly get no
+                // reply at all; see infer_door_state_from_silence(). Anything off this table is
+                // ignored, and a mangled form needs a matching second reply before it counts.
+                this->no_reply_count_ = 0;
+                uint8_t norm;
+                switch (resp) {
+                case 0x52:
+                case 0x12:
+                    norm = 0x52;
+                    break;
+                case 0x54:
+                case 0x04:
+                    norm = 0x54;
+                    break;
+                case 0x56:
+                case 0x06:
+                    norm = 0x56;
+                    break;
+                case 0x55:
+                case 0x2A:
+                    norm = 0x55;
+                    break;
+                case 0x51:
+                    norm = 0x51;
+                    break;
+                default:
+                    ESP_LOGW(TAG, "Ignoring unexpected 0x38 reply: %02X", resp);
+                    this->last_short_reply_ = 0xFF;
+                    return;
+                }
+                if (resp != norm) {
+                    if (resp != this->last_short_reply_) {
+                        ESP_LOGD(TAG, "0x38 reply %02X (= %02X); waiting for a second one to confirm", resp, norm);
+                        this->last_short_reply_ = resp;
+                        return;
+                    }
+                    ESP_LOGD(TAG, "0x38 reply %02X (= %02X) confirmed", resp, norm);
+                }
+                resp = norm;
+            }
+            this->last_short_reply_ = 0xFF;
             DoorState door_state;
-            auto val = cmd.resp & 0x7;
+            auto val = resp & 0x7;
             // 000 0x0 stopped
             // 001 0x1 opening
             // 010 0x2 open
@@ -399,10 +509,15 @@ namespace secplus1 {
             if (cmd && cmd.value() == CommandType::TOGGLE_LOCK_PRESS) {
                 this->do_transmit_if_pending();
             } else {
-                // inject door status request
-                if (flags_.door_moving || (millis() - this->last_status_query_ > 10000)) {
-                    this->transmit_byte(static_cast<uint8_t>(CommandType::QUERY_DOOR_STATUS));
-                    this->last_status_query_ = millis();
+                // inject door status request, in the gap after the opener's answer (see loop())
+                if (this->flags_.door_moving && millis() - this->door_moving_since_ > 60000) {
+                    ESP_LOGD(TAG, "Door still 'moving' after 60 s with no stop status; back to 10 s polls");
+                    this->flags_.door_moving = false;
+                }
+                if (this->flags_.door_moving || (millis() - this->last_status_query_ > 10000)) {
+                    this->last_0x37_ = millis();
+                    this->flags_.got_0x37_reply = false;
+                    this->flags_.inject_0x38_pending = true;
                 }
             }
         } else if (cmd.req == CommandType::QUERY_OTHER_STATUS) {
@@ -432,9 +547,54 @@ namespace secplus1 {
                 this->ratgdo_->received(MotionState::DETECTED);
             }
         } else if (cmd.req == CommandType::TOGGLE_DOOR_PRESS) {
+            // wall button or remote: poll faster until a stop status (or the 60 s timeout)
+            this->flags_.door_moving = true;
+            this->door_moving_since_ = millis();
             this->ratgdo_->received(ButtonState::PRESSED);
         } else if (cmd.req == CommandType::TOGGLE_DOOR_RELEASE) {
             this->ratgdo_->received(ButtonState::RELEASED);
+        }
+    }
+
+    void Secplus1::apply_door_state(DoorState door_state)
+    {
+        if (this->maybe_door_state != door_state) {
+            this->on_door_state_.trigger(door_state);
+        }
+        this->maybe_door_state = door_state;
+        this->door_state = door_state;
+        if (door_state == DoorState::STOPPED || door_state == DoorState::OPEN || door_state == DoorState::CLOSED) {
+            this->flags_.door_moving = false;
+        }
+        this->ratgdo_->received(door_state);
+    }
+
+    // Local fix, 0x37 panels: the opener answers 0x38 when the door is open (12/52), closing
+    // (04/54) or stopped (06/56), but mostly not when it is opening or closed. So silence plus the
+    // bus's motor flag (40 80 running, 40 00 stopped) stands in for those two states.
+    void Secplus1::infer_door_state_from_silence()
+    {
+        if (!this->flags_.is_0x37_panel) {
+            return;
+        }
+        const DoorState s = this->door_state;
+        if (this->flags_.motor_running) {
+            // moving and silent: opening, but only from closed (a closing door answers 04)
+            if (this->no_reply_count_ >= 2 && s == DoorState::CLOSED) {
+                ESP_LOGD(TAG, "Inferred OPENING: motor running, %u queries unanswered", this->no_reply_count_);
+                this->apply_door_state(DoorState::OPENING);
+            }
+            return;
+        }
+        if (millis() - this->motor_changed_at_ < 3000 || s == DoorState::CLOSED) {
+            return;
+        }
+        // stopped and silent: closed. An open or stopped door answers every query, so it takes
+        // more silence to overrule those states than closing, opening or unknown.
+        const uint8_t needed = (s == DoorState::OPEN || s == DoorState::STOPPED) ? 6 : 3;
+        if (this->no_reply_count_ >= needed) {
+            ESP_LOGD(TAG, "Inferred CLOSED: motor stopped, %u queries unanswered (was %s)", this->no_reply_count_, LOG_STR_ARG(DoorState_to_string(s)));
+            this->apply_door_state(DoorState::CLOSED);
         }
     }
 

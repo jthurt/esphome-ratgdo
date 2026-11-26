@@ -131,6 +131,8 @@ namespace secplus1 {
 
         optional<RxCommand> read_command();
         void handle_command(const RxCommand& cmd);
+        void apply_door_state(DoorState door_state);
+        void infer_door_state_from_silence();
 
         void print_rx_packet(const RxPacket& packet) const;
         void print_tx_packet(const TxPacket& packet) const;
@@ -159,6 +161,15 @@ namespace secplus1 {
         uint32_t last_rx_ { 0 };
         uint32_t last_tx_ { 0 };
         uint32_t last_status_query_ { 0 };
+        // 0x37 wall panels (local fix, see secplus1.cpp read_command/loop): the 0x38 status
+        // query is sent in the quiet gap AFTER the opener has answered the panel's 0x37 poll.
+        uint32_t last_0x37_ { 0 }; // when the panel's 0x37 poll was read
+        uint32_t sent_0x38_ { 0 }; // when our injected 0x38 finished sending
+        uint32_t door_moving_since_ { 0 };
+        uint8_t last_short_reply_ { 0xFF }; // last non-standard reply, waiting for a matching second one
+        uint8_t no_reply_count_ { 0 }; // consecutive unanswered 0x38 queries
+        uint8_t prev_ignored_byte_ { 0 }; // to read the panel bus's 40 xx motor flag
+        uint32_t motor_changed_at_ { 0 };
 
         // Larger structures
         std::priority_queue<TxCommand, std::vector<TxCommand>, FirstToSend> pending_tx_;
@@ -183,7 +194,10 @@ namespace secplus1 {
             uint8_t wall_panel_starting : 1;
             uint8_t is_0x37_panel : 1;
             uint8_t rx_reading_msg : 1;
-            uint8_t reserved : 4; // Reserved for future use
+            uint8_t inject_0x38_pending : 1; // a 0x38 query is due after this 0x37 poll
+            uint8_t got_0x37_reply : 1; // the opener has answered the 0x37 poll
+            uint8_t awaiting_0x38_resp : 1; // our 0x38 is out; the next data byte is the door status
+            uint8_t motor_running : 1; // 40 80 on the bus = motor running, 40 00 = stopped
         } flags_ { 0 };
     };
 

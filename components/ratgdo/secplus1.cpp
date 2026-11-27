@@ -292,6 +292,9 @@ namespace secplus1 {
                         // no answer to our 0x38, or the panel has started talking again
                         ESP_LOGD(TAG, "[%d] No reply to 0x38 (next byte %02X after %u ms)", this->last_rx_, ser_byte, since_tx);
                         this->flags_.awaiting_0x38_resp = false;
+                        // a mangled reply is only confirmed by the very next answer, never by one
+                        // minutes later across silence (2026-11-27: stray 04s made phantom CLOSING)
+                        this->last_short_reply_ = 0xFF;
                         if (this->no_reply_count_ < 255) {
                             this->no_reply_count_++;
                         }
@@ -430,8 +433,9 @@ namespace secplus1 {
                 // consistent mangled forms (2026-11-26 captures): 12 for 52 open, 04 for 54 closing,
                 // 06 for 56 stopped, 2A for 55 closed. Opening (51) and closed at rest mostly get no
                 // reply at all; see infer_door_state_from_silence(). Anything off this table is
-                // ignored, and a mangled form needs a matching second reply before it counts.
-                this->no_reply_count_ = 0;
+                // ignored, and a mangled form needs a matching second reply, straight after it,
+                // before it counts. Only an accepted reply resets the silence count: noise must not
+                // keep a stale state alive (2026-11-27: a phantom CLOSING lasted 21 min that way).
                 uint8_t norm;
                 switch (resp) {
                 case 0x52:
@@ -465,6 +469,14 @@ namespace secplus1 {
                         return;
                     }
                     ESP_LOGD(TAG, "0x38 reply %02X (= %02X) confirmed", resp, norm);
+                }
+                this->no_reply_count_ = 0;
+                // A closed door cannot start closing: it has to open first, and the motor has to
+                // run. So from CLOSED, a closing reply without the motor having run is noise.
+                if (norm == 0x54 && this->door_state == DoorState::CLOSED && !this->flags_.motor_running && !this->motor_ran_since_state_) {
+                    ESP_LOGW(TAG, "Ignoring CLOSING reply %02X: door is closed and the motor has not run", cmd.resp);
+                    this->last_short_reply_ = 0xFF;
+                    return;
                 }
                 resp = norm;
             }
@@ -518,6 +530,14 @@ namespace secplus1 {
                 if (this->flags_.door_moving && millis() - this->door_moving_since_ > 60000) {
                     ESP_LOGD(TAG, "Door still 'moving' after 60 s with no stop status; back to 10 s polls");
                     this->flags_.door_moving = false;
+                }
+                // A CLOSING door whose motor has been stopped for 30 s has finished: a door that
+                // stopped part-way answers 06 (stopped) to every query, so with no such answer it
+                // is closed. Catches a CLOSING that silence inference cannot clear because the
+                // opener keeps sending noise instead of nothing.
+                if (this->door_state == DoorState::CLOSING && !this->flags_.motor_running && millis() - this->motor_changed_at_ > 30000 && millis() - this->door_moving_since_ > 60000) {
+                    ESP_LOGW(TAG, "CLOSING for over 60 s with the motor stopped for 30 s; inferring CLOSED");
+                    this->apply_door_state(DoorState::CLOSED);
                 }
                 if (this->flags_.door_moving || (millis() - this->last_status_query_ > 10000)) {
                     this->last_0x37_ = millis();

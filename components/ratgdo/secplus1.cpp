@@ -458,8 +458,9 @@ namespace secplus1 {
             if (this->flags_.is_0x37_panel) {
                 // Local fix. On this ESP8266 with a 0x37 panel the opener's replies arrive in
                 // consistent mangled forms (2026-11-26 captures): 12 for 52 open, 04 for 54 closing,
-                // 06 for 56 stopped, 2A for 55 closed. Opening (51) and closed at rest mostly get no
-                // reply at all; see infer_door_state_from_silence(). Anything off this table is
+                // 06 for 56 stopped, 2A for 55 closed. Opening and closed at rest mostly get no
+                // reply at all; see infer_door_state_from_silence(). A clean 51 has never been seen
+                // here; upstream (#704) reads it as closed at rest, and so does this. Anything off this table is
                 // ignored, and a mangled form needs a matching second reply, straight after it,
                 // before it counts. Only an accepted reply resets the silence count: noise must not
                 // keep a stale state alive (2026-11-27: a phantom CLOSING lasted 21 min that way).
@@ -549,7 +550,11 @@ namespace secplus1 {
                 this->motor_ran_since_state_ = false;
                 if (this->door_state == DoorState::STOPPED || this->door_state == DoorState::OPEN || this->door_state == DoorState::CLOSED) {
                     this->flags_.door_moving = false;
-                } else if (this->door_state == DoorState::OPENING || this->door_state == DoorState::CLOSING) {
+                } else if (!this->flags_.is_0x37_panel && (this->door_state == DoorState::OPENING || this->door_state == DoorState::CLOSING)) {
+                    // 0x37 panels (local fix): door_moving is driven by button presses and the
+                    // bus's 40 80 motor flag, which also stamp door_moving_since_ for the 60 s
+                    // timeout. Setting it here from a (possibly stray) 04 reply would restart
+                    // fast polling with a stale timestamp, the phantom-CLOSING pattern of 2026-11-27.
                     this->flags_.door_moving = true;
                 }
                 this->ratgdo_->received(door_state);
